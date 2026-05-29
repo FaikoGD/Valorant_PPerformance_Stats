@@ -212,6 +212,78 @@ def sync_account(
             request_delay=request_delay,
         )
 
+    last_request_at: float | None = None
+    consecutive_rate_limits = 0
+
+    def _live_delay() -> float:
+        nonlocal request_delay
+        try:
+            live_settings = load_config().get("settings", {})
+            request_delay = max(0.0, float(live_settings.get("request_delay", request_delay)))
+        except Exception:
+            pass
+        return float(request_delay)
+
+    def _target_requests_per_window(delay: float) -> int:
+        if delay <= 0:
+            return 30
+        # 6.25s yields a target of 10 requests/60s, not 14+ bursts.  Keep a
+        # hard local ceiling of 30 because that is the current native key limit
+        # the user reported, while the delay setting can choose a lower target.
+        return max(1, min(30, int(math.ceil(60.0 / delay))))
+
+    def _wait_until_paced(status_text: str, display_page: int, display_max: int) -> None:
+        """Throttle every Henrik request, including probes, rank checks and retries.
+
+        Previous versions only slept during the download loop. Max-page probes
+        and retries could therefore send many requests in a few seconds, which
+        explains 429s even when the configured pace looked safe.
+        """
+        nonlocal last_request_at
+        while True:
+            delay = _live_delay()
+            now = time.time()
+            waits: list[float] = []
+            if last_request_at is not None and delay > 0:
+                waits.append(last_request_at + delay - now)
+
+            target_count = _target_requests_per_window(delay)
+            cutoff = now - float(SYNC_REQUEST_WINDOW_SECONDS)
+            recent = [ts for ts in tracker.timestamps if ts >= cutoff]
+            if len(recent) >= target_count:
+                waits.append(min(recent) + float(SYNC_REQUEST_WINDOW_SECONDS) - now + 0.35)
+
+            wait_for = max([w for w in waits if w > 0], default=0.0)
+            if wait_for <= 0:
+                last_request_at = time.time()
+                return
+            render(status_text, display_page, display_max, f"⏳ {math.ceil(wait_for)}s")
+            time.sleep(min(1.0, wait_for))
+
+    def _window_clear_wait() -> int:
+        delay = _live_delay()
+        target_count = _target_requests_per_window(delay)
+        now = time.time()
+        cutoff = now - float(SYNC_REQUEST_WINDOW_SECONDS)
+        recent = [ts for ts in tracker.timestamps if ts >= cutoff]
+        if len(recent) < target_count:
+            return 0
+        return max(0, int(math.ceil(min(recent) + float(SYNC_REQUEST_WINDOW_SECONDS) - now + 0.5)))
+
+    def _cooldown_for_rate_limit(exc: requests.HTTPError, base_cooldown: int) -> int:
+        header_or_base = _retry_after_seconds(exc, base_cooldown)
+        # Repeated 429s usually mean the remote bucket still contains requests
+        # made before this sync or by another open tab/process. Escalate instead
+        # of retrying every 15s forever.
+        escalated = int(base_cooldown * (2 ** max(consecutive_rate_limits - 1, 0)))
+        escalated = min(max(escalated, base_cooldown), 120)
+        return max(header_or_base, escalated, _window_clear_wait())
+
+    def _pause_countdown(status_text: str, seconds: int, display_page: int, display_max: int) -> None:
+        for seconds_left in range(max(1, int(seconds)), 0, -1):
+            render(status_text, display_page, display_max, f"⏸ {seconds_left}s")
+            time.sleep(1)
+
     def fetch_offset(
         page_index: int,
         purpose: str,
@@ -219,18 +291,26 @@ def sync_account(
         progress_page: int | None = None,
         progress_max: int | None = None,
     ) -> dict[str, Any]:
-        nonlocal rate_limits
+        nonlocal rate_limits, consecutive_rate_limits
         if page_index in page_cache:
-            return page_cache[page_index]
+            cached = page_cache[page_index]
+            _append_detail(detail_lines, detail_box, f"Use cached page {page_index + 1}: {len(cached.get('data') or [])} game(s) ({purpose})")
+            return cached
         start_offset = page_index * page_size
         display_page = int(progress_page if progress_page is not None else page_index + 1)
         display_max = int(progress_max if progress_max is not None else planned_cap)
         while True:
+            _wait_until_paced(
+                f"Pacing API requests before {purpose} page {page_index + 1}.",
+                display_page,
+                display_max,
+            )
             rolling = tracker.mark()
             render(f"{purpose}: checking page {page_index + 1}. Requests in last {SYNC_REQUEST_WINDOW_SECONDS}s: {rolling}.", display_page, display_max)
             _append_detail(detail_lines, detail_box, f"Request page {page_index + 1} start={start_offset} size={page_size} ({purpose}); rolling={rolling}/{SYNC_REQUEST_WINDOW_SECONDS}s")
             try:
                 page = fetch_one_page_with_meta(api_key, account, mode, page_size, start_offset)
+                consecutive_rate_limits = 0
                 data = page.get("data") or []
                 if not isinstance(data, list):
                     data = []
@@ -241,21 +321,20 @@ def sync_account(
             except requests.HTTPError as exc:
                 if getattr(exc, "response", None) is not None and exc.response.status_code == 429:
                     rate_limits += 1
+                    consecutive_rate_limits += 1
                     try:
                         live_settings = load_config().get("settings", {})
                         live_cooldown = int(live_settings.get("cooldown", rate_limit_cooldown))
                     except Exception:
                         live_cooldown = rate_limit_cooldown
-                    cooldown = _retry_after_seconds(exc, live_cooldown)
-                    _append_detail(detail_lines, detail_box, f"429 on page {page_index + 1}; cooldown {cooldown}s")
-                    for seconds_left in range(cooldown, 0, -1):
-                        render(
-                            f"⏸ Rate limited on page {page_index + 1}. Paused by API cooldown.",
-                            display_page,
-                            display_max,
-                            f"⏸ {seconds_left}s",
-                        )
-                        time.sleep(1)
+                    cooldown = _cooldown_for_rate_limit(exc, live_cooldown)
+                    _append_detail(detail_lines, detail_box, f"429 on page {page_index + 1}; adaptive cooldown {cooldown}s (streak {consecutive_rate_limits})")
+                    _pause_countdown(
+                        f"⏸ Rate limited on page {page_index + 1}. Waiting for the API bucket to recover.",
+                        cooldown,
+                        display_page,
+                        display_max,
+                    )
                     continue
                 raise
 
@@ -267,18 +346,27 @@ def sync_account(
         planned_cap=planned_match_cap,
     )
 
-    # Rank metadata is useful, but it should not stop match syncing.
+    # Rank metadata is useful, but it should not stop match syncing. It still
+    # counts against the same API key bucket, so it goes through the same pacing
+    # and adaptive cooldown as match-history pages.
     try:
-        tracker.mark()
-        render("Checking current rank metadata…", 0, planned_cap)
+        _wait_until_paced("Pacing API requests before current-rank metadata check.", 0, planned_cap)
+        rolling = tracker.mark()
+        render(f"Checking current rank metadata… Requests in last {SYNC_REQUEST_WINDOW_SECONDS}s: {rolling}.", 0, planned_cap)
         mmr = fetch_current_mmr(api_key, account)
+        consecutive_rate_limits = 0
         if mmr:
             set_player_meta(account, **mmr)
             _append_detail(detail_lines, detail_box, "Current-rank metadata updated.")
     except requests.HTTPError as exc:
         if getattr(exc, "response", None) is not None and exc.response.status_code == 429:
             rate_limits += 1
-            _append_detail(detail_lines, detail_box, "429 while checking current rank; continuing with match sync.")
+            consecutive_rate_limits += 1
+            cooldown = _cooldown_for_rate_limit(exc, rate_limit_cooldown)
+            _append_detail(detail_lines, detail_box, f"429 while checking current rank; adaptive cooldown {cooldown}s before match sync.")
+            _pause_countdown("⏸ Current-rank request hit the API limit. Waiting before match sync.", cooldown, 0, planned_cap)
+        else:
+            raise
     except Exception as exc:
         _append_detail(detail_lines, detail_box, f"Current-rank metadata skipped: {exc}")
 

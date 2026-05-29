@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
@@ -76,14 +77,112 @@ def iter_players(match: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _norm_text(value: Any, *, strip_accents: bool = False) -> str:
+    text = str(value or "").strip().casefold()
+    if strip_accents:
+        text = "".join(
+            ch for ch in unicodedata.normalize("NFKD", text)
+            if not unicodedata.combining(ch)
+        )
+    return text
+
+
+def _first_value(data: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        value = data.get(key)
+        if value not in (None, ""):
+            return value
+    return ""
+
+
+def _candidate_player_objects(match: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    direct_keys = ("player", "account", "user", "me", "self")
+    for key in direct_keys:
+        value = match.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+
+    candidates.extend(iter_players(match))
+
+    # Some Henrik payloads wrap the target player in a stats/player card rather
+    # than a full 10-player list. If the match object itself looks player-like,
+    # keep it as a last direct candidate.
+    if isinstance(match.get("stats"), dict) or any(k in match for k in ("kills", "deaths", "assists", "puuid")):
+        candidates.append(match)
+
+    # De-duplicate by object id while preserving order.
+    seen: set[int] = set()
+    out: list[dict[str, Any]] = []
+    for candidate in candidates:
+        ident = id(candidate)
+        if ident not in seen:
+            seen.add(ident)
+            out.append(candidate)
+    return out
+
+
+def _player_name_tag(player: dict[str, Any]) -> tuple[str, str]:
+    nested_account = player.get("account") if isinstance(player.get("account"), dict) else {}
+    nested_game_name = player.get("gameName") if isinstance(player.get("gameName"), dict) else {}
+
+    name = _first_value(
+        player,
+        (
+            "name", "game_name", "gameName", "riot_name", "riotName",
+            "display_name", "displayName", "username", "nick",
+        ),
+    )
+    tag = _first_value(
+        player,
+        ("tag", "tag_line", "tagLine", "riot_tag", "riotTag", "tagline"),
+    )
+
+    if not name and isinstance(nested_account, dict):
+        name = _first_value(nested_account, ("name", "game_name", "gameName", "display_name", "displayName"))
+    if not tag and isinstance(nested_account, dict):
+        tag = _first_value(nested_account, ("tag", "tag_line", "tagLine", "tagline"))
+    if not name and isinstance(nested_game_name, dict):
+        name = _first_value(nested_game_name, ("gameName", "name"))
+    if not tag and isinstance(nested_game_name, dict):
+        tag = _first_value(nested_game_name, ("tagLine", "tag"))
+
+    # Common compact display fields: "Name#TAG".
+    if (not tag) and isinstance(name, str) and "#" in name:
+        name_part, tag_part = name.rsplit("#", 1)
+        return str(name_part), str(tag_part)
+
+    for combined_key in ("riot_id", "riotId", "display", "displayName"):
+        combined = player.get(combined_key)
+        if isinstance(combined, str) and "#" in combined:
+            name_part, tag_part = combined.rsplit("#", 1)
+            return str(name_part), str(tag_part)
+
+    return str(name or ""), str(tag or "")
+
+
 def find_player(match: dict[str, Any], account: Account) -> dict[str, Any] | None:
-    target_name = account.name.strip().lower()
-    target_tag = account.tag.strip().lower()
-    for player in iter_players(match):
-        player_name = str(player.get("name") or player.get("game_name") or player.get("gameName") or "").strip().lower()
-        player_tag = str(player.get("tag") or player.get("tag_line") or player.get("tagLine") or "").strip().lower()
-        if player_name == target_name and player_tag == target_tag:
+    target_name = _norm_text(account.name)
+    target_tag = _norm_text(account.tag)
+    target_name_plain = _norm_text(account.name, strip_accents=True)
+    target_tag_plain = _norm_text(account.tag, strip_accents=True)
+
+    candidates = _candidate_player_objects(match)
+    for player in candidates:
+        player_name, player_tag = _player_name_tag(player)
+        if _norm_text(player_name) == target_name and _norm_text(player_tag) == target_tag:
             return player
+        if _norm_text(player_name, strip_accents=True) == target_name_plain and _norm_text(player_tag, strip_accents=True) == target_tag_plain:
+            return player
+
+    # If the endpoint returns a player-specific payload with exactly one player
+    # object, keep it instead of skipping the whole match. Do not do this for a
+    # full match lobby, because that could accidentally save an opponent.
+    if len(candidates) == 1:
+        only = candidates[0]
+        if isinstance(only.get("stats"), dict) or any(k in only for k in ("kills", "deaths", "assists", "damage_made")):
+            return only
+
     return None
 
 

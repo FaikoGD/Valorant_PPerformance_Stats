@@ -7,7 +7,7 @@ from pathlib import Path
 # X = major, Y = minor, Z = hotfix, State = Beta / Stable / Perview
 APP_VERSION_MAJOR = 3
 APP_VERSION_MINOR = 4
-APP_VERSION_HOTFIX = 0
+APP_VERSION_HOTFIX = 1
 APP_VERSION_STATE = "Beta"
 APP_VERSION = f"v{APP_VERSION_MAJOR}.{APP_VERSION_MINOR}.{APP_VERSION_HOTFIX}_{APP_VERSION_STATE}"
 APP_TITLE = f"VALORANT Performance Dashboard {APP_VERSION}"
@@ -30,14 +30,14 @@ LEGACY_DB_PATH = DB_PATH
 API_BASE = "https://api.henrikdev.xyz"
 
 # Safe sync defaults: up to 10 matches per request, 300-match cap,
-# 6.05s delay, and short 429 cooldown tuned for reliable local syncing.
+# 6.25s delay, and adaptive 429 cooldown tuned for reliable local syncing.
 DEFAULT_MATCHES_PER_REQUEST = 10
 PAGE_SIZE = DEFAULT_MATCHES_PER_REQUEST
 DEFAULT_PAGE_SIZE = PAGE_SIZE
 MAX_FETCH_PAGES = 2999
 DEFAULT_MAX_REQUESTS = 300
 MAX_REQUESTS = DEFAULT_MAX_REQUESTS
-REQUEST_DELAY_SECONDS = 6.05
+REQUEST_DELAY_SECONDS = 6.25
 DEFAULT_REQUEST_DELAY_SECONDS = REQUEST_DELAY_SECONDS
 # Backwards-compatible alias used by app.py.
 DEFAULT_REQUEST_DELAY = REQUEST_DELAY_SECONDS

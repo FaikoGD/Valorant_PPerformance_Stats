@@ -29,7 +29,7 @@ def default_config() -> dict[str, Any]:
             "min_matches_reliable": 3,
             "max_requests": 300,
             "page_size": 10,
-            "request_delay": 6.05,
+            "request_delay": 6.25,
             "cooldown": 15,
             "safe_sync_enabled": True,
             "smart_sync": True,
@@ -71,10 +71,10 @@ def load_config() -> dict[str, Any]:
             settings["max_requests"] = 300
         try:
             current_delay = float(settings.get("request_delay", 2.1))
-            if abs(current_delay - 2.1) < 0.01 or abs(current_delay - 4.35) < 0.01:
-                settings["request_delay"] = 6.05
+            if abs(current_delay - 2.1) < 0.01 or abs(current_delay - 4.35) < 0.01 or abs(current_delay - 6.05) < 0.01:
+                settings["request_delay"] = 6.25
         except Exception:
-            settings["request_delay"] = 6.05
+            settings["request_delay"] = 6.25
         try:
             if int(settings.get("cooldown", 65)) >= 60:
                 settings["cooldown"] = 15

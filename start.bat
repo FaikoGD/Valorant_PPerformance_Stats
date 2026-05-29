@@ -1,7 +1,7 @@
 @echo off
-title VALORANT Dashboard v3.4.0_Beta
+title VALORANT Dashboard v3.4.1_Beta
 cd /d "%~dp0"
-echo Starting VALORANT Dashboard v3.4.0_Beta...
+echo Starting VALORANT Dashboard v3.4.1_Beta...
 if not exist .venv (
   py -m venv .venv
 )
